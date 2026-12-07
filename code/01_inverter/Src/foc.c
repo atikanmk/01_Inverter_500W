@@ -15,6 +15,7 @@
 #include "cnv.h"
 #include "pwm.h"
 #include "config.h"
+#include <math.h>
 
 /************************************
  * EXTERN VARIABLES
@@ -34,6 +35,8 @@
 #define FOC_VQ_NEG_MAX_PERC          (-10000)
 #define FOC_VD_POS_MAX_PERC          (1000)
 #define FOC_VD_NEG_MAX_PERC          (-5000)
+#define FOC_PI_CLOSE_LOOP_IN_RPM     (80)
+#define FOC_PI_OPEN_LOOP_IN_RPM      (40)
 #define FOC_CLARKE_K1_Q15            18919
 #define FOC_CLARKE_K2_Q15            37837
 /* Alpha/beta -> phase with 1/sqrt(3) folded in, so |Vs| = 10000 gives 10000 peak-to-peak. */
@@ -44,12 +47,18 @@
 /************************************
  * PRIVATE TYPEDEFS
  ************************************/
-
+typedef enum
+{
+    EN_FOC_CTRL_STATE_IDLE = 0,
+    EN_FOC_CTRL_STATE_OPEN_LOOP = 1,
+    EN_FOC_CTRL_STATE_CLOSED_LOOP = 2
+} ENUM_FOC_CTRL_STATE_T;
 /************************************
  * STATIC VARIABLES
  ************************************/
 static s4 s4g_foc_iq_pi_integral_q10;
 static s4 s4g_foc_id_pi_integral_q10;
+static s4 s4g_foc_is_pi_integral_q10;
 static s4 s4s_d_ft_static;
 static s4 s4s_q_ft_static;
 
@@ -76,6 +85,7 @@ s4 s4g_foc_svm_w_cpct;
 s4 s4g_foc_trq_cmd;
 s4 s4g_foc_spd_rpm;
 u2 u2g_foc_tps_centi_perc;
+ENUM_FOC_CTRL_STATE_T enum_foc_ctrl_state;
 
 /************************************
  * FUNCTION PROTOTYPES
@@ -87,9 +97,12 @@ static EN_COM_STS_T ens_foc_svm(s4 s4t_valpha, s4 s4t_vbeta, s4 *s4t_svm_u, s4 *
 static s4 ens_foc_limit_duty(s4 s4t_duty);
 static EN_COM_STS_T ens_foc_trq_ref(void);
 static EN_COM_STS_T ens_foc_curr_ref(s4 s4t_trq_cmd_ca, s4 s4t_rpm, s4 s4t_iq_feb_ca, s4 *ps4t_iq_ref_ca, s4 *ps4t_id_ref_ca);
-static EN_COM_STS_T ens_foc_curr_pi_cal(s4 s4t_iq_ref_ca, s4 s4t_id_ref_ca, s4 s4t_iq_feb_ca, s4 s4t_id_feb_ca, s4 *s4t_vq_cpct, s4 *s4t_vd_cpct);
+static EN_COM_STS_T eng_foc_curr_pi_close_loop(s4 s4t_iq_ref_ca, s4 s4t_id_ref_ca, s4 s4t_iq_feb_ca, s4 s4t_id_feb_ca, s4 *s4t_vq_cpct, s4 *s4t_vd_cpct);
+static EN_COM_STS_T eng_foc_curr_pi_open_loop(s4 s4t_iq_ref_ca, s4 s4t_id_ref_ca, s4 s4t_iq_feb_ca, s4 s4t_id_feb_ca, s4 *s4t_vq_cpct, s4 *s4t_vd_cpct);
+static s4 s4s_foc_is_mag_from_dq(s4 s4t_d_ca, s4 s4t_q_ca);
 static s2 ens_foc_sin_q15(u2 u2t_angle_deg);
 static s2 ens_foc_cos_q15(u2 u2t_angle_deg);
+static void eng_foc_curr_pi(s4 s4t_iq_ref_ca, s4 s4t_id_ref_ca, s4 s4t_iq_feb_ca, s4 s4t_id_feb_ca, s4 *s4t_vq_cpct, s4 *s4t_vd_cpct);
 
 /************************************
  * FUNCTIONS
@@ -186,11 +199,13 @@ EN_COM_STS_T eng_foc_init(void)
     s4g_foc_svm_w_cpct = 0;
     s4g_foc_iq_pi_integral_q10 = 0;
     s4g_foc_id_pi_integral_q10 = 0;
+    s4g_foc_is_pi_integral_q10 = 0;
     s4s_d_ft_static = 0;
     s4s_q_ft_static = 0;
     s4g_foc_trq_cmd = 0;
     s4g_foc_spd_rpm = 0;
     u2g_foc_tps_centi_perc = 0u;
+    enum_foc_ctrl_state = EN_FOC_CTRL_STATE_IDLE;
     /*=========OUTPUT==========*/
     return EN_COM_STS_OK;
 }
@@ -241,16 +256,8 @@ EN_COM_STS_T eng_foc_main(void)
 
     (void)ens_foc_curr_ref(s4t_trq, s4t_spd_rpm, s4t_iq_feb_ca, &s4t_iq_ref_ca, &s4t_id_ref_ca);
 
-	#if (0)
-    /* Open-loop: Vq from throttle centi-%, Vd = 0 (tuning). PI stays off. */
-    s4t_vq_cpct = (s4)u2t_tps_centi_perc;
-    if (s4t_vq_cpct > FOC_VQ_POS_MAX_PERC)
-    {
-        s4t_vq_cpct = FOC_VQ_POS_MAX_PERC;
-    }
-    s4t_vd_cpct = 0;
-	#endif
-	ens_foc_curr_pi_cal(s4t_iq_ref_ca, s4t_id_ref_ca, s4t_iq_feb_ca, s4t_id_feb_ca, &s4t_vq_cpct, &s4t_vd_cpct);
+    eng_foc_curr_pi(s4t_iq_ref_ca, s4t_id_ref_ca, s4t_iq_feb_ca, s4t_id_feb_ca, &s4t_vq_cpct, &s4t_vd_cpct);
+
     (void)ens_foc_inverse_park_transform(s4t_vd_cpct, s4t_vq_cpct, u2t_angle_est,
                                          &s4t_valpha_cpct, &s4t_vbeta_cpct);
     (void)ens_foc_svm(s4t_valpha_cpct, s4t_vbeta_cpct,
@@ -332,7 +339,7 @@ static EN_COM_STS_T ens_foc_curr_ref(s4 s4t_trq_cmd_ca, s4 s4t_rpm, s4 s4t_iq_fe
 }
 
 /**
- * @fn     ens_foc_curr_pi_cal
+ * @fn     eng_foc_curr_pi_close_loop
  * @id     FOC-006
  * @brief  Current PI regulators for Vq and Vd
  * @param  s4t_iq_ref_ca: Iq reference in centi-amperes (s4)
@@ -343,7 +350,7 @@ static EN_COM_STS_T ens_foc_curr_ref(s4 s4t_trq_cmd_ca, s4 s4t_rpm, s4 s4t_iq_fe
  * @param  s4t_vd_cpct: Pointer to Vd command in centi-percent (s4)
  * @return EN_COM_STS_OK
  */
-static EN_COM_STS_T ens_foc_curr_pi_cal(s4 s4t_iq_ref_ca, s4 s4t_id_ref_ca, s4 s4t_iq_feb_ca, s4 s4t_id_feb_ca, s4 *s4t_vq_cpct, s4 *s4t_vd_cpct)
+static EN_COM_STS_T eng_foc_curr_pi_close_loop(s4 s4t_iq_ref_ca, s4 s4t_id_ref_ca, s4 s4t_iq_feb_ca, s4 s4t_id_feb_ca, s4 *s4t_vq_cpct, s4 *s4t_vd_cpct)
 {
     s4 s4t_iq_error_ca;
     s4 s4t_id_error_ca;
@@ -351,55 +358,152 @@ static EN_COM_STS_T ens_foc_curr_pi_cal(s4 s4t_iq_ref_ca, s4 s4t_id_ref_ca, s4 s
     s4 s4t_id_integral_next_q10;
     s4 s4t_vq_unlimited_cpct;
     s4 s4t_vd_unlimited_cpct;
+    u1 u1t_pwm_enb_sts;
 
-    /*==========INPUT==========*/
-    if (u1g_pwm_get_pwm_enb_sts() == 0u)
+    /*==========INPUT==========*/ 
+    u1t_pwm_enb_sts = u1g_pwm_get_pwm_enb_sts();
+    
+
+    /*========OPERATION========*/
+
+    if (u1t_pwm_enb_sts == 0u)
     {
         s4g_foc_iq_pi_integral_q10 = 0;
         s4g_foc_id_pi_integral_q10 = 0;
         *s4t_vq_cpct = 0;
         *s4t_vd_cpct = 0;
-        return EN_COM_STS_OK;
     }
+    else
+    {
+        s4t_iq_error_ca = s4t_iq_ref_ca - s4t_iq_feb_ca;
+        s4t_id_error_ca = s4t_id_ref_ca - s4t_id_feb_ca;
+
+        /* Closed-loop PI: integrate first, then clamp output and back-calculate integral on saturation. */
+        s4t_iq_integral_next_q10 = s4g_foc_iq_pi_integral_q10 + (s4t_iq_error_ca * FOC_CURRENT_PI_KI_Q10);
+        s4t_id_integral_next_q10 = s4g_foc_id_pi_integral_q10 + (s4t_id_error_ca * FOC_CURRENT_PI_KI_Q10);
+        s4t_vq_unlimited_cpct = ((s4t_iq_error_ca * FOC_CURRENT_PI_KP_Q10) + s4t_iq_integral_next_q10) / FOC_PI_SCALE;
+        s4t_vd_unlimited_cpct = ((s4t_id_error_ca * FOC_CURRENT_PI_KP_Q10) + s4t_id_integral_next_q10) / FOC_PI_SCALE;
+
+        if (s4t_vq_unlimited_cpct > FOC_VQ_POS_MAX_PERC)
+        {
+            *s4t_vq_cpct = FOC_VQ_POS_MAX_PERC;
+            s4g_foc_iq_pi_integral_q10 = ((*s4t_vq_cpct * FOC_PI_SCALE) - (s4t_iq_error_ca * FOC_CURRENT_PI_KP_Q10));
+        }
+        else if (s4t_vq_unlimited_cpct < FOC_VQ_NEG_MAX_PERC)
+        {
+            *s4t_vq_cpct = FOC_VQ_NEG_MAX_PERC;
+            s4g_foc_iq_pi_integral_q10 = ((*s4t_vq_cpct * FOC_PI_SCALE) - (s4t_iq_error_ca * FOC_CURRENT_PI_KP_Q10));
+        }
+        else
+        {
+            s4g_foc_iq_pi_integral_q10 = s4t_iq_integral_next_q10;
+            *s4t_vq_cpct = s4t_vq_unlimited_cpct;
+        }
+
+        if (s4t_vd_unlimited_cpct > FOC_VD_POS_MAX_PERC)
+        {
+            *s4t_vd_cpct = FOC_VD_POS_MAX_PERC;
+            s4g_foc_id_pi_integral_q10 = ((*s4t_vd_cpct * FOC_PI_SCALE) - (s4t_id_error_ca * FOC_CURRENT_PI_KP_Q10));
+        }
+        else if (s4t_vd_unlimited_cpct < FOC_VD_NEG_MAX_PERC)
+        {
+            *s4t_vd_cpct = FOC_VD_NEG_MAX_PERC;
+            s4g_foc_id_pi_integral_q10 = ((*s4t_vd_cpct * FOC_PI_SCALE) - (s4t_id_error_ca * FOC_CURRENT_PI_KP_Q10));
+        }
+        else
+        {
+            s4g_foc_id_pi_integral_q10 = s4t_id_integral_next_q10;
+            *s4t_vd_cpct = s4t_vd_unlimited_cpct;
+        }
+    }
+    /*=========OUTPUT==========*/
+    return EN_COM_STS_OK;
+}
+
+/**
+ * @fn     eng_foc_curr_pi_open_loop
+ * @brief  Open-loop PI on Is magnitude vector; Vd is fixed to 0
+ * @param  s4t_iq_ref_ca: Iq reference in centi-amperes (s4)
+ * @param  s4t_id_ref_ca: Id reference in centi-amperes (s4)
+ * @param  s4t_iq_feb_ca: Iq feedback in centi-amperes (s4)
+ * @param  s4t_id_feb_ca: Id feedback in centi-amperes (s4)
+ * @param  s4t_vq_cpct: Pointer to Vq command in centi-percent (s4)
+ * @param  s4t_vd_cpct: Pointer to Vd command in centi-percent (s4)
+ * @return EN_COM_STS_OK
+ */
+static EN_COM_STS_T eng_foc_curr_pi_open_loop(s4 s4t_iq_ref_ca, s4 s4t_id_ref_ca, s4 s4t_iq_feb_ca, s4 s4t_id_feb_ca, s4 *s4t_vq_cpct, s4 *s4t_vd_cpct)
+{
+    s4 s4t_is_ref_ca;
+    s4 s4t_is_feb_ca;
+    s4 s4t_is_error_ca;
+    s4 s4t_is_integral_next_q10;
+    s4 s4t_vq_unlimited_cpct;
+    u1 u1t_pwm_enb_sts;
+
+    /*==========INPUT==========*/
+    u1t_pwm_enb_sts = u1g_pwm_get_pwm_enb_sts();
+    s4t_is_ref_ca = s4s_foc_is_mag_from_dq(s4t_id_ref_ca, s4t_iq_ref_ca);
+    s4t_is_feb_ca = s4s_foc_is_mag_from_dq(s4t_id_feb_ca, s4t_iq_feb_ca);
 
     /*========OPERATION========*/
-    s4t_iq_error_ca = s4t_iq_ref_ca - s4t_iq_feb_ca;
-    s4t_id_error_ca = s4t_id_ref_ca - s4t_id_feb_ca;
-    s4t_iq_integral_next_q10 = s4g_foc_iq_pi_integral_q10 + (s4t_iq_error_ca * FOC_CURRENT_PI_KI_Q10);
-    s4t_id_integral_next_q10 = s4g_foc_id_pi_integral_q10 + (s4t_id_error_ca * FOC_CURRENT_PI_KI_Q10);
-    s4t_vq_unlimited_cpct = ((s4t_iq_error_ca * FOC_CURRENT_PI_KP_Q10) + s4t_iq_integral_next_q10) / FOC_PI_SCALE;
-    s4t_vd_unlimited_cpct = ((s4t_id_error_ca * FOC_CURRENT_PI_KP_Q10) + s4t_id_integral_next_q10) / FOC_PI_SCALE;
-
-    if (s4t_vq_unlimited_cpct > FOC_VQ_POS_MAX_PERC)
+    if (u1t_pwm_enb_sts == 0u)
     {
-        *s4t_vq_cpct = FOC_VQ_POS_MAX_PERC;
-    }
-    else if (s4t_vq_unlimited_cpct < FOC_VQ_NEG_MAX_PERC)
-    {
-        *s4t_vq_cpct = FOC_VQ_NEG_MAX_PERC;
+        s4g_foc_is_pi_integral_q10 = 0;
+        *s4t_vq_cpct = 0;
+        *s4t_vd_cpct = 0;
     }
     else
     {
-        s4g_foc_iq_pi_integral_q10 = s4t_iq_integral_next_q10;
-        *s4t_vq_cpct = s4t_vq_unlimited_cpct;
-    }
+        s4t_is_error_ca = s4t_is_ref_ca - s4t_is_feb_ca;
+        s4t_is_integral_next_q10 = s4g_foc_is_pi_integral_q10 + (s4t_is_error_ca * FOC_CURRENT_PI_KI_Q10);
+        s4t_vq_unlimited_cpct = ((s4t_is_error_ca * FOC_CURRENT_PI_KP_Q10) + s4t_is_integral_next_q10) / FOC_PI_SCALE;
 
-    if (s4t_vd_unlimited_cpct > FOC_VD_POS_MAX_PERC)
-    {
-        *s4t_vd_cpct = FOC_VD_POS_MAX_PERC;
-    }
-    else if (s4t_vd_unlimited_cpct < FOC_VD_NEG_MAX_PERC)
-    {
-        *s4t_vd_cpct = FOC_VD_NEG_MAX_PERC;
-    }
-    else
-    {
-        s4g_foc_id_pi_integral_q10 = s4t_id_integral_next_q10;
-        *s4t_vd_cpct = s4t_vd_unlimited_cpct;
+        if (s4t_vq_unlimited_cpct > FOC_VQ_POS_MAX_PERC)
+        {
+            *s4t_vq_cpct = FOC_VQ_POS_MAX_PERC;
+            s4g_foc_is_pi_integral_q10 = ((*s4t_vq_cpct * FOC_PI_SCALE) - (s4t_is_error_ca * FOC_CURRENT_PI_KP_Q10));
+        }
+        else if (s4t_vq_unlimited_cpct < FOC_VQ_NEG_MAX_PERC)
+        {
+            *s4t_vq_cpct = FOC_VQ_NEG_MAX_PERC;
+            s4g_foc_is_pi_integral_q10 = ((*s4t_vq_cpct * FOC_PI_SCALE) - (s4t_is_error_ca * FOC_CURRENT_PI_KP_Q10));
+        }
+        else
+        {
+            *s4t_vq_cpct = s4t_vq_unlimited_cpct;
+            s4g_foc_is_pi_integral_q10 = s4t_is_integral_next_q10;
+        }
+
+        *s4t_vd_cpct = 0;
     }
 
     /*=========OUTPUT==========*/
     return EN_COM_STS_OK;
+}
+
+/**
+ * @fn     s4s_foc_is_mag_from_dq
+ * @brief  Convert d/q currents into Is vector magnitude (sqrt(Id^2 + Iq^2))
+ * @param  s4t_d_ca: D-axis current in centi-amperes (s4)
+ * @param  s4t_q_ca: Q-axis current in centi-amperes (s4)
+ * @return Is magnitude in centi-amperes
+ */
+static s4 s4s_foc_is_mag_from_dq(s4 s4t_d_ca, s4 s4t_q_ca)
+{
+    double dt_d;
+    double dt_q;
+    double dt_is;
+
+    dt_d = (double)s4t_d_ca;
+    dt_q = (double)s4t_q_ca;
+    dt_is = sqrt((dt_d * dt_d) + (dt_q * dt_q));
+
+    if (dt_is > 2147483647.0)
+    {
+        return 2147483647;
+    }
+
+    return (s4)dt_is;
 }
 
 /**
@@ -649,3 +753,91 @@ static EN_COM_STS_T ens_foc_trq_ref(void)
 
     return EN_COM_STS_OK;
 }
+
+static void eng_foc_curr_pi(s4 s4t_iq_ref_ca, s4 s4t_id_ref_ca, s4 s4t_iq_feb_ca, s4 s4t_id_feb_ca, s4 *s4t_vq_cpct, s4 *s4t_vd_cpct)
+{
+    s4 s4t_spd_rpm = 0;
+    s4 s4t_abs_rpm = 0;
+    u1 u1t_pwm_enb_sts = 0u;
+
+    /*==========INPUT==========*/
+    /* Get rpm */
+    s4t_spd_rpm = s4g_foc_spd_rpm;
+    /* Get pwm state */
+    u1t_pwm_enb_sts = u1g_pwm_get_pwm_enb_sts();
+
+    /*========OPERATION========*/
+    /* Absolute value of rpm for state machine */
+    s4t_abs_rpm = s4t_spd_rpm;
+    if (s4t_abs_rpm < 0)
+    {
+        s4t_abs_rpm = -s4t_abs_rpm;
+    }
+
+    /* State machine for FOC control: idle, open-loop, closed-loop */
+    switch (enum_foc_ctrl_state)
+    {
+        case EN_FOC_CTRL_STATE_IDLE:
+            enum_foc_ctrl_state = EN_FOC_CTRL_STATE_OPEN_LOOP;
+            if (u1t_pwm_enb_sts != 0u)
+            {
+                if (s4t_abs_rpm > FOC_PI_CLOSE_LOOP_IN_RPM)
+                {
+                    enum_foc_ctrl_state = EN_FOC_CTRL_STATE_CLOSED_LOOP;
+                }
+                else
+                {
+                    enum_foc_ctrl_state = EN_FOC_CTRL_STATE_OPEN_LOOP;
+                }
+            }
+            else
+            {
+                /* Wait */
+            }
+
+            break;
+
+        case EN_FOC_CTRL_STATE_OPEN_LOOP:
+
+            (void)eng_foc_curr_pi_open_loop(s4t_iq_ref_ca, s4t_id_ref_ca, s4t_iq_feb_ca, s4t_id_feb_ca, s4t_vq_cpct, s4t_vd_cpct);
+            if (u1t_pwm_enb_sts == 0u)
+            {
+                enum_foc_ctrl_state = EN_FOC_CTRL_STATE_IDLE;
+            }
+            else if (s4t_abs_rpm > FOC_PI_CLOSE_LOOP_IN_RPM)
+            {
+                enum_foc_ctrl_state = EN_FOC_CTRL_STATE_CLOSED_LOOP;
+            }
+            else
+            {
+                /* Wait */
+            }
+
+            break;
+
+        case EN_FOC_CTRL_STATE_CLOSED_LOOP:
+            (void)eng_foc_curr_pi_close_loop(s4t_iq_ref_ca, s4t_id_ref_ca, s4t_iq_feb_ca, s4t_id_feb_ca, s4t_vq_cpct, s4t_vd_cpct);
+            if (u1t_pwm_enb_sts == 0u)
+            {
+                enum_foc_ctrl_state = EN_FOC_CTRL_STATE_IDLE;
+            }
+            else if (s4t_abs_rpm <= FOC_PI_OPEN_LOOP_IN_RPM)
+            {
+                enum_foc_ctrl_state = EN_FOC_CTRL_STATE_OPEN_LOOP;
+            }
+            else
+            {
+                /* Wait */
+            }
+            break;
+
+        default:
+            enum_foc_ctrl_state = EN_FOC_CTRL_STATE_IDLE;
+            break;
+    }
+
+    /*=========OUTPUT==========*/
+}
+
+
+
