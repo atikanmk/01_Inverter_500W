@@ -56,8 +56,6 @@
 static volatile u4 u4sg_task_tick_100us;
 /* Accumulated us from TIM2; eng_task_main() drains 1 ms work in background. */
 static volatile u4 u4sg_task_div_1ms_us;
-/* Main drains ADC/cnv when set by TIM2 (keeps ISR short). */
-static volatile u1 u1sg_task_do_adc_cnv;
 /* Debug: how many times TIM2 nested/overran (UIF already set on entry). */
 volatile u4 u4g_task_isr_overrun;
 
@@ -101,7 +99,6 @@ EN_COM_STS_T eng_task_init(void)
 
     u4sg_task_tick_100us = 0u;
     u4sg_task_div_1ms_us = 0u;
-    u1sg_task_do_adc_cnv = 0u;
     u4g_task_isr_overrun = 0u;
 
     TIM2_DIER |= TIM_DIER_UIE;
@@ -115,39 +112,15 @@ EN_COM_STS_T eng_task_main(void)
 {
     u4 u4t_due_slots;
     u4 u4t_i;
-    u1 u1t_do_adc;
-
-    /*
-     * ADC + current conversion in normal context (not TIM2).
-     * At 8 MHz / heavy -Og, blocking ADC inside 100 us ISR freezes main cnt.
-     */
-    __asm volatile ("cpsid i" ::: "memory");
-    u1t_do_adc = u1sg_task_do_adc_cnv;
-    u1sg_task_do_adc_cnv = 0u;
-    __asm volatile ("cpsie i" ::: "memory");
-
-    if (u1t_do_adc != 0u)
-    {
-        (void)ADC_TriggerFromPwmCycle();
-        (void)eng_cnv_100us();
-        (void)eng_foc_main();
-    }
 
     /*
      * Normal context 1 ms task (not inside TIM2_IRQHandler).
-     * Claim due slots under brief IRQ mask, then run work with IRQ enabled
-     * so FOC/Hall can still preempt a long 1 ms burst.
+     * Claim due slots under brief IRQ mask so the ISR cannot race the update.
      */
     __asm volatile ("cpsid i" ::: "memory");
     u4t_due_slots = u4sg_task_div_1ms_us / TASK_1000_USEC;
     u4sg_task_div_1ms_us -= (u4t_due_slots * TASK_1000_USEC);
     __asm volatile ("cpsie i" ::: "memory");
-
-    /* Cap catch-up so a long stall does not block main forever. */
-    if (u4t_due_slots > 5u)
-    {
-        u4t_due_slots = 5u;
-    }
 
     for (u4t_i = 0u; u4t_i < u4t_due_slots; u4t_i++)
     {
@@ -176,12 +149,10 @@ u4 u4g_task_get_tick_100us(void)
  */
 EN_COM_STS_T eng_task_on_100us(void)
 {
-    /*
-     * CCR update only. FOC/ADC/cnv run in main.
-     * At the real 8 MHz HSI a full FOC call overruns 100 us (overrun ~= tick).
-     */
+    (void)ADC_TriggerFromPwmCycle();
+    (void)eng_cnv_100us();
+    (void)eng_foc_main();
     vdg_pwm_on_100_us();
-    u1sg_task_do_adc_cnv = 1u;
 
     return EN_COM_STS_OK;
 }
@@ -216,7 +187,7 @@ void TIM2_IRQHandler(void)
         u4sg_task_tick_100us++;
         (void)eng_task_on_100us();
 
-        /* Timebase only — do not call eng_task_on_1ms() / ADC / FOC here. */
+        /* Timebase only — do not call eng_task_on_1ms() here. */
         u4sg_task_div_1ms_us += TASK_IRQ_PERIOD;
 
         /* UIF already set again => this ISR took longer than one period. */
